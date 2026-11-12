@@ -1,0 +1,23 @@
+
+## GSM8K Data Preparation (2026-11-04)
+Compute node: c0613
+Slurm job: 11632264
+Partition: short
+CPUs: 2
+Requested memory: 8G
+
+Hugging Face cache:
+  /projects/llpr/li.xinzi/hf_cache
+
+Dataset:
+  openai/gsm8k, main, train
+  20 samples, seed 42
+
+Result:
+  Successfully generated both JSONL files.
+  No GPU required.
+
+Note:
+  Dataset preparation was killed on the login node
+  but completed successfully on the CPU compute node.
+  Root cause of login-node SIGKILL remains unconfirmed.

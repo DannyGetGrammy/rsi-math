@@ -1,0 +1,13 @@
+.venv/
+__pycache__/
+*.pyc
+.env
+.env.*
+data/
+results/
+checkpoints/
+wandb/
+*.log
+*.pt
+*.pth
+*.safetensors

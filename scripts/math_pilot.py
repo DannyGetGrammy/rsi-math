@@ -9,7 +9,8 @@ from collections import Counter
 from pathlib import Path
 
 DATASET = "SevenAIGmbH/MATH-lighteval"
-REVISION = "f06834690385b29df31ccc717250746a3ba0322b"
+REVISION = "0530c78699ea5e8eb5530600900e1f328b48acad"
+TRAIN_FILE = "data/train-00000-of-00001.parquet"
 SUBJECTS = {"Algebra", "Prealgebra", "Number Theory"}
 LEVELS = (2, 3, 4)
 LEVEL_LABELS = {f"Level {level}": level for level in LEVELS}
@@ -93,11 +94,15 @@ def write_rows(path, rows):
 
 def prepare(output_dir, per_level, seed):
     from datasets import load_dataset
+    from huggingface_hub import hf_hub_download
 
     if (output_dir / "solver_drafts.jsonl").exists():
         raise FileExistsError("Use a new --output-dir for a different pilot")
     smoke()
-    train = load_dataset(DATASET, "default", split="train", revision=REVISION)
+    train_path = hf_hub_download(
+        repo_id=DATASET, repo_type="dataset", filename=TRAIN_FILE, revision=REVISION,
+    )
+    train = load_dataset("parquet", data_files={"train": train_path}, split="train")
     pools = {level: [] for level in LEVELS}
     seen = set()
     for row in train:
@@ -138,7 +143,8 @@ def prepare(output_dir, per_level, seed):
     write_rows(output_dir / "questions.jsonl", questions)
     write_rows(output_dir / "answer_key.jsonl", answers)
     manifest = {
-        "dataset": DATASET, "revision": REVISION, "split": "train", "seed": seed,
+        "dataset": DATASET, "revision": REVISION, "train_file": TRAIN_FILE,
+        "split": "train", "seed": seed,
         "subjects": sorted(SUBJECTS), "counts": dict(Counter(row["level"] for row in questions)),
         "skipped_unparseable_gold_ids": skipped,
         "model": MODEL, "max_new_tokens": MAX_NEW_TOKENS, "thinking": False, "sampling": False,

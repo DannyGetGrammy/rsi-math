@@ -12,8 +12,7 @@ DATASET = "SevenAIGmbH/MATH-lighteval"
 REVISION = "0530c78699ea5e8eb5530600900e1f328b48acad"
 TRAIN_FILE = "data/train-00000-of-00001.parquet"
 SUBJECTS = {"Algebra", "Prealgebra", "Number Theory"}
-LEVELS = (2, 3, 4)
-LEVEL_LABELS = {f"Level {level}": level for level in LEVELS}
+DEFAULT_LEVELS = (2, 3, 4)
 MODEL = "Qwen/Qwen3-4B"
 MAX_NEW_TOKENS = 512
 FINAL_LABEL = re.compile(
@@ -92,7 +91,7 @@ def write_rows(path, rows):
     temp.replace(path)
 
 
-def prepare(output_dir, per_level, seed):
+def prepare(output_dir, per_level, seed, levels=DEFAULT_LEVELS):
     from datasets import load_dataset
     from huggingface_hub import hf_hub_download
 
@@ -103,21 +102,22 @@ def prepare(output_dir, per_level, seed):
         repo_id=DATASET, repo_type="dataset", filename=TRAIN_FILE, revision=REVISION,
     )
     train = load_dataset("parquet", data_files={"train": train_path}, split="train")
-    pools = {level: [] for level in LEVELS}
+    level_labels = {f"Level {level}": level for level in levels}
+    pools = {level: [] for level in level_labels.values()}
     seen = set()
     for row in train:
-        if row["type"] not in SUBJECTS or row["level"] not in LEVEL_LABELS:
+        if row["type"] not in SUBJECTS or row["level"] not in level_labels:
             continue
         question = row["problem"].strip()
         if "[asy]" in question.lower() or question in seen:
             continue
         seen.add(question)
-        pools[LEVEL_LABELS[row["level"]]].append(row)
+        pools[level_labels[row["level"]]].append(row)
 
     rng = random.Random(seed)
     questions = []
     answers = []
-    skipped = {level: [] for level in LEVELS}
+    skipped = {level: [] for level in pools}
     for level, pool in pools.items():
         selected = 0
         rng.shuffle(pool)
@@ -218,7 +218,7 @@ def score(output_dir):
     write_rows(output_dir / "scored_drafts.jsonl", drafts)
 
     summary = {}
-    for level in LEVELS:
+    for level in sorted({row["level"] for row in drafts}):
         rows = [row for row in drafts if row["level"] == level]
         counts = Counter(row["status"] for row in rows)
         summary[f"Level {level}"] = {
@@ -240,6 +240,10 @@ def main():
     parser.add_argument("--output-dir", type=Path, default=Path("results/math_pilot"))
     parser.add_argument("--per-level", type=int, default=30)
     parser.add_argument("--seed", type=int, default=2027)
+    parser.add_argument(
+        "--levels", type=int, nargs="+", choices=range(1, 6),
+        default=DEFAULT_LEVELS, help="Difficulty levels to sample when preparing data",
+    )
     args = parser.parse_args()
 
     if args.command == "smoke":
@@ -247,7 +251,7 @@ def main():
     elif args.command == "prepare":
         if args.per_level < 1:
             parser.error("--per-level must be positive")
-        prepare(args.output_dir, args.per_level, args.seed)
+        prepare(args.output_dir, args.per_level, args.seed, args.levels)
     elif args.command == "generate":
         generate(args.output_dir)
     else:

@@ -84,6 +84,7 @@ def prepare(args):
         selected.extend(part[:args.per_level])
     if len({x[0]["id"] for x in selected}) != len(selected):
         raise ValueError("Training bank duplicate ID")
+    rng.shuffle(selected)
     write_rows(questions_path, [x[0] for x in selected])
     write_rows(key_path, [x[1] for x in selected])
     (args.data_dir / "manifest.json").write_text(json.dumps({
@@ -349,9 +350,9 @@ def train(args):
     if start_cycle > args.cycles:
         print("Already complete", flush=True)
         return
-    rng = random.Random(args.seed + start_cycle)
-    # Deterministic disjoint blocks across successive cycles (with wrap).
+    # Deterministic independent RNG per cycle, including after resume.
     for cycle in range(start_cycle, args.cycles + 1):
+        rng = random.Random(args.seed + cycle)
         offset = ((cycle - 1) * args.questions_per_phase) % len(questions)
         batch = (questions[offset:] + questions[:offset])[:args.questions_per_phase]
         log = {"updates": [], "rollouts": [], "cycle": cycle, "mode": args.mode}

@@ -183,19 +183,39 @@ def verdict(text):
     return m.group(1).lower() if m else "unparseable"
 
 
+def adapter_fingerprint(model):
+    """Hash trainable adapter tensors to independently verify weight changes."""
+    digest = hashlib.sha256()
+    for name, parameter in model.named_parameters():
+        if not parameter.requires_grad:
+            continue
+        digest.update(name.encode())
+        digest.update(parameter.detach().float().cpu().contiguous().numpy().tobytes())
+    return digest.hexdigest()
+
+
 def update(trainer, agent_idx, samples, label, log):
     varied = sum(len({round(v, 6) for v in s.returns}) > 1 for s in samples)
+    changed = False
     if varied:
+        before = adapter_fingerprint(trainer.agents[agent_idx])
         trainer._update_from_samples(agent_idx, samples)
+        changed = before != adapter_fingerprint(trainer.agents[agent_idx])
+        if not changed:
+            raise RuntimeError(
+                f"{label}: reward varied, but the trainable adapter weights did not change"
+            )
     log["updates"].append({
         "phase": label, "agent_idx": agent_idx,
         "groups": len(samples), "varied_groups": varied,
+        "parameters_changed": changed,
         "mean_reward": (
             sum(s.node_mean_reward for s in samples) / len(samples)
             if samples else None
         ),
     })
-    print(f"{label}: groups={len(samples)} reward_variation={varied}", flush=True)
+    print(f"{label}: groups={len(samples)} reward_variation={varied} "
+          f"parameters_changed={changed}", flush=True)
 
 
 def judge_phase(trainer, tokenizer, entries, refs, args, rng, cycle, log):
@@ -309,6 +329,7 @@ def train(args):
     if not torch.cuda.is_available():
         raise RuntimeError("Run on a GPU compute node via sbatch")
     questions = read_rows(args.data_dir / "train_questions.jsonl")
+    questions = [row for row in questions if row["level"] in args.train_levels]
     answers = read_rows(args.data_dir / "train_answer_key.jsonl")
     refs = {x["id"]: parse_latex(x["gold"]) for x in answers}
     if len(refs) != len(answers) or any(not x for x in refs.values()):
@@ -371,7 +392,9 @@ def main():
     p.add_argument("--seed", type=int, default=2029)
     p.add_argument("--cycles", type=int, default=2)
     p.add_argument("--questions-per-phase", type=int, default=8)
-    p.add_argument("--group-size", type=int, default=2)
+    p.add_argument("--group-size", type=int, default=4)
+    p.add_argument("--train-levels", type=int, nargs="+", choices=(3, 4, 5),
+                   default=[4, 5])
     p.add_argument("--lr", type=float, default=5e-6)
     p.add_argument("--initial-tokens", type=int, default=512)
     p.add_argument("--judge-tokens", type=int, default=256)

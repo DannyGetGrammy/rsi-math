@@ -9,7 +9,6 @@ import hashlib
 import json
 import random
 from collections import Counter
-from contextlib import nullcontext
 from pathlib import Path
 
 import torch
@@ -20,6 +19,9 @@ from comlrl.trainers.reinforce.magrpo import MAGRPOConfig, MAGRPOTrainer, NodeSa
 
 from math_pilot import DATASET, REVISION, TRAIN_FILE, MODEL, last_box, parse_latex, read_rows, write_rows
 from math_pilot_recover import check
+from partner_sampling import (
+    PARTNER_POLICY, historical_partners, choose_partner, solver_partner,
+)
 
 SOLVER_SYSTEM = (
     "Solve the math problem accurately and concisely. "
@@ -142,15 +144,13 @@ def chat(tokenizer, system, user):
     )
 
 
-def sample(trainer, agent_idx, prompt, k, tokens, disable_adapter=False):
+def sample(trainer, agent_idx, prompt, k, tokens):
     model = trainer.agents[agent_idx]
-    ctx = model.disable_adapter() if disable_adapter else nullcontext()
-    with ctx:
-        batch = trainer._generate_completions(
-            model, [{"prompt": prompt}], agent_idx=agent_idx,
-            num_return_sequences=k, max_new_tokens=tokens,
-            prompts_override=[prompt],
-        )
+    batch = trainer._generate_completions(
+        model, [{"prompt": prompt}], agent_idx=agent_idx,
+        num_return_sequences=k, max_new_tokens=tokens,
+        prompts_override=[prompt],
+    )
     texts = batch["completions"][0]
     if len(texts) != k:
         raise RuntimeError(f"Expected {k} generations, got {len(texts)}")
@@ -220,43 +220,51 @@ def update(trainer, agent_idx, samples, label, log):
 
 def judge_phase(trainer, tokenizer, entries, refs, args, rng, cycle, log):
     """Freeze Solver; optimize Judge feedback by downstream task improvement."""
+    archive = historical_partners(args.output, cycle) if args.mode == "partner" else []
+    log["partner_archive"] = [str(path) for path in archive]
     rows = entries[:args.questions_per_phase]
     for n, row in enumerate(rows, 1):
         q = row["question"]
         ref = refs[row["id"]]
-        use_early = args.mode == "partner" and rng.random() < 0.25
-        solver_prompt = chat(tokenizer, SOLVER_SYSTEM, q)
-        _, drafts = sample(trainer, 0, solver_prompt, 1, args.initial_tokens,
-                           disable_adapter=use_early)
-        draft = drafts[0]
-        c0 = correct(draft, ref)
-        jp = chat(tokenizer, JUDGE_SYSTEM,
-                  "Problem:\n" + q + "\n\nAttempted solution:\n" + draft)
-        judge_batch, feedbacks = sample(trainer, 1, jp, args.group_size, args.judge_tokens)
-        rewards = []
-        rows_log = []
-        for fb in feedbacks:
-            revision_prompt = chat(
-                tokenizer, SOLVER_SYSTEM,
-                "Problem:\n" + q + "\n\nOriginal attempt:\n" + draft
-                + "\n\nJudge feedback:\n" + fb
-                + "\n\nRevise the solution after checking the critique."
-            )
-            _, revisions = sample(trainer, 0, revision_prompt, 1, args.revision_tokens)
-            c1 = correct(revisions[0], ref)
-            v = verdict(fb)
-            vgood = float(
-                (v == "correct" and c0 == 1.0)
-                or (v == "incorrect" and c0 == 0.0)
-            )
-            reward = 0.5 * vgood + 0.5 * (c1 - c0)
-            rewards.append(reward)
-            rows_log.append({"verdict": v, "c0": c0, "c1": c1, "reward": reward})
+        partner = choose_partner(args.mode, archive, rng)
+        with solver_partner(trainer.agents[0], partner):
+            solver_prompt = chat(tokenizer, SOLVER_SYSTEM, q)
+            _, drafts = sample(trainer, 0, solver_prompt, 1, args.initial_tokens)
+            draft = drafts[0]
+            c0 = correct(draft, ref)
+            jp = chat(tokenizer, JUDGE_SYSTEM,
+                      "Problem:\n" + q + "\n\nAttempted solution:\n" + draft)
+            judge_batch, feedbacks = sample(trainer, 1, jp, args.group_size, args.judge_tokens)
+            rewards = []
+            rows_log = []
+            for fb in feedbacks:
+                revision_prompt = chat(
+                    tokenizer, SOLVER_SYSTEM,
+                    "Problem:\n" + q + "\n\nOriginal attempt:\n" + draft
+                    + "\n\nJudge feedback:\n" + fb
+                    + "\n\nRevise the solution after checking the critique."
+                )
+                _, revisions = sample(trainer, 0, revision_prompt, 1, args.revision_tokens)
+                c1 = correct(revisions[0], ref)
+                v = verdict(fb)
+                vgood = float(
+                    (v == "correct" and c0 == 1.0)
+                    or (v == "incorrect" and c0 == 0.0)
+                )
+                reward = 0.5 * vgood + 0.5 * (c1 - c0)
+                rewards.append(reward)
+                rows_log.append({"verdict": v, "c0": c0, "c1": c1, "reward": reward})
         sample_node = node(trainer, 1, 1, judge_batch, rewards)
         update(trainer, 1, [sample_node], "judge", log)
         log["rollouts"].append({
             "cycle": cycle, "phase": "judge", "id": row["id"],
-            "early_solver_partner": use_early, "c0": c0,
+            "early_solver_partner": partner is not None, "c0": c0,
+            "solver_partner_kind": "historical" if partner is not None else "current",
+            "solver_partner_checkpoint": str(
+                partner if partner is not None
+                else args.output / f"cycle_{cycle - 1:02d}" / "solver"
+            ),
+            "partner_history_available": bool(archive),
             "candidates": rows_log,
         })
         print(f"Cycle {cycle} Judge {n}/{len(rows)} id={row['id']}", flush=True)
@@ -320,6 +328,7 @@ def save_cycle(trainer, output, cycle, mode, log):
         "mode": mode, "completed_cycles": cycle,
         "checkpoint": str(checkpoint),
         "comlrl_source_commit": "27f309ede",
+        "partner_sampling_policy": PARTNER_POLICY,
     }, indent=2) + "\n")
     temp.replace(output / "run_state.json")
     print(f"Saved {checkpoint}", flush=True)
@@ -343,6 +352,11 @@ def train(args):
     state = json.loads(state_path.read_text()) if state_path.exists() else None
     if state and state["mode"] != args.mode:
         raise ValueError("Cannot resume with a different mode")
+    if (state and args.mode == "partner"
+            and state.get("partner_sampling_policy") != PARTNER_POLICY):
+        raise ValueError(
+            "Legacy partner run used base-model sampling; start a new output directory"
+        )
     start_cycle = int(state["completed_cycles"]) + 1 if state else 1
     adapter_paths = (
         [Path(state["checkpoint"]) / "solver",
@@ -410,3 +424,4 @@ def main():
 
 if __name__ == "__main__":
     main()
+
